@@ -54,6 +54,47 @@ class ProfileScrollTests(unittest.TestCase):
         self.assertEqual(scroll.call_count, 1)
         self.assertGreaterEqual(scroll.call_args[0][1], 4)
 
+    def _advance(self, uia_cards, ocr_cards_sequence):
+        """模拟一次滚动：UIA 恒定返回 uia_cards，OCR 依次返回 ocr_cards_sequence。"""
+        anchor = {"title": "331名编制！南京市教育系统公开招聘", "center_y_1000": 936, "time_group": "今天"}
+        window = rpa.WindowInfo(5, "微信", "Chrome_WidgetWin_0", rpa.Rect(0, 0, 1114, 1032))
+        ocr = iter(ocr_cards_sequence)
+        with patch.object(rpa, "profile_feed_from_uia", return_value={"articles": uia_cards}), \
+                patch.object(rpa.PROFILE_OCR, "inspect_profile_feed",
+                             side_effect=lambda _img: {"articles": next(ocr)}), \
+                patch.object(rpa, "capture_window"), patch.object(rpa, "activate_window"), \
+                patch.object(rpa, "scroll_window_down") as down, \
+                patch.object(rpa, "scroll_window_up") as up, \
+                patch.object(rpa, "log_event"), patch.object(rpa.time, "sleep"):
+            notches = rpa.advance_profile_list(window, [anchor])
+        return notches, down, up
+
+    def test_ocr_confirms_anchor_when_uia_reads_no_cards(self) -> None:
+        # 新版微信主页 UIA 读不到卡片，滚动后由 OCR 确认锚点，不得回滚。
+        moved = [{"title": "331名编制！南京市教育系统公开招聘", "center_y_1000": 420}]
+        notches, down, up = self._advance([], [moved])
+        self.assertEqual(up.call_count, 0)
+        self.assertEqual(down.call_count, 1)
+        self.assertEqual(notches, 5)
+
+    def test_unreadable_screen_never_scrolls_back(self) -> None:
+        notches, _down, up = self._advance([], [[]])
+        self.assertEqual(up.call_count, 0)
+        self.assertEqual(notches, 5)
+
+    def test_scroll_back_is_always_less_than_scroll_down(self) -> None:
+        # 识别到卡片但始终不含锚点：回滚总格数必须小于下滚格数，保证净前进。
+        others = [{"title": "别的文章", "center_y_1000": 500}]
+        notches, _down, up = self._advance([], [others] * 20)
+        total_up = sum(call.args[1] for call in up.call_args_list)
+        self.assertLess(total_up, notches)
+
+    def test_overshoot_recovers_one_notch_at_a_time(self) -> None:
+        others = [{"title": "别的文章", "center_y_1000": 500}]
+        back = [{"title": "331名编制！南京市教育系统公开招聘", "center_y_1000": 150}]
+        _notches, _down, up = self._advance([], [others, back])
+        self.assertEqual([call.args[1] for call in up.call_args_list], [1])
+
     def test_large_vertical_gap_is_filled_from_the_other_feed(self) -> None:
         primary = {
             "recognition_method": "uia-profile-feed",

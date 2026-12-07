@@ -30,10 +30,8 @@ def _read_tab_names(hwnd: int) -> list[str]:
     uia = GetModule("UIAutomationCore.dll")
     automation = CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
     root = automation.ElementFromHandle(hwnd)
-    # 查询范围限定为目标 HWND 的标签控件，不读取正文或其他应用。
-    condition = automation.CreatePropertyCondition(30003, 50019)
-    tabs = root.FindAll(4, condition)  # TreeScope_Descendants
-    return [tabs.GetElement(index).CurrentName or "" for index in range(tabs.Length)]
+    # 查询范围限定为目标 HWND 的浏览器标签，不读取正文或其他应用。
+    return [tab.CurrentName or "" for tab in _browser_tab_elements(automation, root)]
 
 
 def probe_page(hwnd: int) -> dict:
@@ -63,14 +61,40 @@ def select_tab(hwnd: int, identity: tuple) -> bool:
         return False
 
 
+UIA_TAB_ITEM = 50019
+UIA_DOCUMENT = 50030
+
+
+def _document_tab_ids(automation, root) -> set[tuple]:
+    """网页文档内部的 TabItem（如公众号主页“全部/贴图/文章/视频号”）。
+
+    新版微信把主页内导航暴露为 TabItem。它们是页面内容，不是浏览器标签；
+    混入浏览器标签会让导航器对其调用 Select()，误点“视频号”。
+    """
+    documents = root.FindAll(4, automation.CreatePropertyCondition(30003, UIA_DOCUMENT))
+    tab_condition = automation.CreatePropertyCondition(30003, UIA_TAB_ITEM)
+    ids: set[tuple] = set()
+    for index in range(documents.Length):
+        inner = documents.GetElement(index).FindAll(4, tab_condition)
+        ids.update(tuple(inner.GetElement(i).GetRuntimeId()) for i in range(inner.Length))
+    return ids
+
+
+def _browser_tab_elements(automation, root) -> list:
+    """只返回浏览器标签栏的 TabItem，排除网页文档内部的同类控件。"""
+    tabs = root.FindAll(4, automation.CreatePropertyCondition(30003, UIA_TAB_ITEM))
+    in_document = _document_tab_ids(automation, root)
+    elements = [tabs.GetElement(i) for i in range(tabs.Length)]
+    return [tab for tab in elements if tuple(tab.GetRuntimeId()) not in in_document]
+
+
 def _select_tab(hwnd: int, identity: list) -> bool:
     from comtypes.client import CreateObject, GetModule
     uia = GetModule("UIAutomationCore.dll")
     automation = CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
     root = automation.ElementFromHandle(hwnd)
-    tabs = root.FindAll(4, automation.CreatePropertyCondition(30003, 50019))
-    matches = [tabs.GetElement(i) for i in range(tabs.Length)
-               if list(tabs.GetElement(i).GetRuntimeId()) == identity]
+    matches = [tab for tab in _browser_tab_elements(automation, root)
+               if list(tab.GetRuntimeId()) == identity]
     if len(matches) != 1:
         return False
     matches[0].GetCurrentPattern(10010).QueryInterface(uia.IUIAutomationSelectionItemPattern).Select()
@@ -86,11 +110,9 @@ def _read_page(hwnd: int) -> dict:
     uia = GetModule("UIAutomationCore.dll")
     automation = CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
     root = automation.ElementFromHandle(hwnd)
-    documents = root.FindAll(4, automation.CreatePropertyCondition(30003, 50030))
+    documents = root.FindAll(4, automation.CreatePropertyCondition(30003, UIA_DOCUMENT))
     payload = {"ok": True, "hwnd": hwnd, "documents": [], "tabs": []}
-    tabs = root.FindAll(4, automation.CreatePropertyCondition(30003, 50019))
-    for index in range(tabs.Length):
-        tab = tabs.GetElement(index)
+    for tab in _browser_tab_elements(automation, root):
         try:
             selected = bool(tab.GetCurrentPropertyValue(30079))
         except Exception:
@@ -131,8 +153,11 @@ def _read_page(hwnd: int) -> dict:
             rows.append({"text": name, "type": element.CurrentControlType,
                          "rect": [rect.left, rect.top, rect.right, rect.bottom],
                          "offscreen": bool(element.CurrentIsOffscreen)})
+        inner_tabs = doc.FindAll(4, automation.CreatePropertyCondition(30003, UIA_TAB_ITEM))
+        page_tabs = [inner_tabs.GetElement(i).CurrentName or "" for i in range(inner_tabs.Length)]
         payload["documents"].append({"id": list(doc.GetRuntimeId()),
-                                      "name": doc.CurrentName or "", "rows": rows})
+                                      "name": doc.CurrentName or "", "rows": rows,
+                                      "tabs": [name for name in page_tabs if name]})
     return payload
 
 

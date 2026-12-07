@@ -142,6 +142,8 @@ METRICS_RE = re.compile(
 COMBINED_METRICS_RE = re.compile(
     rf"^(.+?)阅读\s*([\d.]+万?\+?)\s*赞\s*([\d.]+万?\+?){METRIC_FRIEND_SUFFIX}$"
 )
+# 无指标锚点的自由文本分组只接受该长度以上的行，避免把封面海报文案当作标题。
+MIN_FREE_TITLE_LENGTH = 5
 
 
 class WeChatProfileOCR:
@@ -864,11 +866,13 @@ class WeChatProfileOCR:
             # 资料页滚动后第一张卡片可能紧贴顶部，后续仍会通过时间分组约束是否采集。
             if not height * 0.08 <= row["center_y"] <= height * 0.97:
                 continue
-            if len(normalized) < 5:
-                continue
             title_rows.append(row)
 
         title_rows.sort(key=lambda row: (row["center_y"], row["left"]))
+        # 短标题（如“好消息”）同样是文章，不能因长度丢弃。短文本行只作为
+        # 指标锚点的后备候选：同一指标上方有长标题行时仍只用长行，避免把
+        # “原创”等角标拼进标题；自由文本回退分组仍要求 5 字以上，防止封面文案。
+        long_title_rows = [row for row in title_rows if len(row["normalized"]) >= MIN_FREE_TITLE_LENGTH]
 
         # 公众号卡片的真实标题位于“阅读/赞”指标正上方；封面图内部可能包含
         # Logo、榜单、表格和海报文案，不能把所有 OCR 行都视为文章标题。
@@ -884,18 +888,22 @@ class WeChatProfileOCR:
                 anchored_groups.append(([title_row], metric))
                 continue
 
-            candidates = [
-                row
-                for row in title_rows
-                if row["bottom"] <= metric["top"] + height * 0.008
-                and 0 <= metric["top"] - row["bottom"] <= height * 0.12
-                # 标题和指标左边缘基本对齐。适度放宽以兼容 OCR 框偏移，
-                # 但不能跨到双列布局中的相邻卡片。
-                and abs(row["left"] - metric["left"]) <= width * 0.12
-                and metric["left"] - width * 0.05
-                <= row["center_x"]
-                <= metric["left"] + width * 0.36
-            ]
+            def above_metric(row: dict[str, Any]) -> bool:
+                return (
+                    row["bottom"] <= metric["top"] + height * 0.008
+                    and 0 <= metric["top"] - row["bottom"] <= height * 0.12
+                    # 标题和指标左边缘基本对齐。适度放宽以兼容 OCR 框偏移，
+                    # 但不能跨到双列布局中的相邻卡片。
+                    and abs(row["left"] - metric["left"]) <= width * 0.12
+                    and metric["left"] - width * 0.05
+                    <= row["center_x"]
+                    <= metric["left"] + width * 0.36
+                )
+
+            candidates = [row for row in long_title_rows if above_metric(row)]
+            if not candidates:
+                # 没有长标题行时，紧贴指标上方的短行就是短标题本身。
+                candidates = [row for row in title_rows if above_metric(row)]
             if not candidates:
                 continue
             nearest = max(candidates, key=lambda row: (row["bottom"], row["confidence"]))
@@ -936,7 +944,7 @@ class WeChatProfileOCR:
             }
 
         groups: list[list[dict[str, Any]]] = []
-        for row in title_rows:
+        for row in long_title_rows:
             if not groups:
                 groups.append([row])
                 continue

@@ -57,14 +57,20 @@ class Page:
 
 
 def page_from_probe(data: dict, account: str = "") -> Page:
-    """主页要求名称、分类导航和私信/关注控件同时成立，避免撞到正文署名。"""
+    """主页要求名称、分类导航和私信/关注控件同时成立，避免撞到正文署名。
+
+    分类导航（全部/文章）在旧版微信是普通文字，新版是文档内 TabItem
+    （探测层放在 ``doc["tabs"]``），两种来源都作为主页证据。
+    """
     hwnd = int(data.get("hwnd", 0))
     documents = data.get("documents", [])
     for doc in documents:
         names = {normalize(row["text"]) for row in doc.get("rows", [])}
+        page_tabs = {normalize(tab) for tab in doc.get("tabs", [])}
         name = doc.get("name", "")
         key = str(doc.get("id", [])) + ":" + normalize(name)
-        profile = {"全部", "文章"} <= names and bool({"私信", "关注", "已关注"} & names)
+        profile = ({"全部", "文章"} <= (names | page_tabs)
+                   and bool({"私信", "关注", "已关注"} & names))
         if profile and (not account or normalize(account) == normalize(name)):
             return Page(hwnd, key, "profile", name, name)
         if "搜一搜" in name and "搜索" in names:

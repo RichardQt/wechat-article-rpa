@@ -1756,6 +1756,10 @@ def scroll_window_down(rect: Rect, wheel_notches: int = 2) -> None:
 
 # 单屏最多约 4 张卡片。固定滚 2 格时，12 屏几乎还停在同一批文章上。
 PROFILE_PAGE_LIMIT = 30
+# 去标点后少于该长度的卡片标题按“短标题”处理：只接受完全一致，不做前缀/相似度匹配。
+SHORT_TITLE_LENGTH = 5
+# 正文与卡片不符时最多尝试的次数（含首次）；每次都会重新定位，不复用旧坐标。
+MISMATCH_RETRY_ATTEMPTS = 2
 
 
 def profile_scroll_notches(anchor_y: int) -> int:
@@ -1796,8 +1800,32 @@ def _same_profile_card(anchor: dict[str, Any], card: dict[str, Any]) -> bool:
     return not anchor_group or not card_group or anchor_group == card_group
 
 
+def visible_profile_cards(window: WindowInfo) -> tuple[list[dict[str, Any]] | None, str]:
+    """读取当前屏卡片，识别方式与资料页分析一致：先 UIA，读不到再截图 OCR。
+
+    新版微信主页卡片在无障碍树中可能读不到。若此时只看 UIA，滚动后会
+    误判“锚点卡片丢失”而往回滚。两种方式都读不到时返回 None，表示无法判断。
+    """
+    try:
+        cards = profile_feed_from_uia(window).get("articles") or []
+        if cards:
+            return cards, "uia"
+    except Exception as exc:  # noqa: BLE001 - UIA 失败继续走 OCR
+        log_event("profile_scroll_probe_failed", method="uia", error=str(exc))
+    try:
+        cards = PROFILE_OCR.inspect_profile_feed(capture_window(window.rect)).get("articles") or []
+    except Exception as exc:  # noqa: BLE001
+        log_event("profile_scroll_probe_failed", method="ocr", error=str(exc))
+        return None, "none"
+    return (cards, "ocr") if cards else (None, "none")
+
+
 def advance_profile_list(window: WindowInfo, articles: list[dict[str, Any]]) -> int:
-    """按当前屏最下方的卡片滚动，并在滚过头时把这张卡片拉回屏幕。"""
+    """按当前屏最下方的卡片滚动，并在滚过头时把这张卡片拉回屏幕。
+
+    只有在确实识别到卡片、且锚点不在其中时才回滚；每次回滚 1 格，总回滚格数
+    严格小于下滚格数，保证每轮滚动都有净前进，列表不会被拉回顶部。
+    """
     anchor = lowest_profile_article(articles)
     notches = 4 if anchor is None else profile_scroll_notches(int(anchor["center_y_1000"]))
     activate_window(window.hwnd)
@@ -1806,28 +1834,20 @@ def advance_profile_list(window: WindowInfo, articles: list[dict[str, Any]]) -> 
         return notches
     time.sleep(0.35)
 
-    def visible_anchor() -> dict[str, Any] | None:
-        feed = profile_feed_from_uia(window)
-        matches = [card for card in feed.get("articles") or [] if _same_profile_card(anchor, card)]
-        if len(matches) != 1:
-            return None
-        return matches[0]
+    def find_anchor(cards: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+        matches = [card for card in cards or [] if _same_profile_card(anchor, card)]
+        return matches[0] if len(matches) == 1 else None
 
+    cards, method = visible_profile_cards(window)
+    visible = find_anchor(cards)
     recovered = 0
-    try:
-        visible = visible_anchor()
-    except Exception as exc:
-        log_event("profile_scroll_probe_failed", error=str(exc))
-        return notches
-    while visible is None and recovered < 4:
-        scroll_window_up(window.rect, 2)
+    max_recover = max(0, notches - 1)
+    while cards is not None and visible is None and recovered < max_recover:
+        scroll_window_up(window.rect, 1)
         recovered += 1
         time.sleep(0.3)
-        try:
-            visible = visible_anchor()
-        except Exception as exc:
-            log_event("profile_scroll_probe_failed", error=str(exc))
-            break
+        cards, method = visible_profile_cards(window)
+        visible = find_anchor(cards)
     if visible is not None and int(visible.get("center_y_1000") or 0) > 560:
         extra = min(profile_scroll_notches(int(visible["center_y_1000"])), 6)
         scroll_window_down(window.rect, extra)
@@ -1838,6 +1858,8 @@ def advance_profile_list(window: WindowInfo, articles: list[dict[str, Any]]) -> 
         anchor=str(anchor.get("title") or ""),
         anchor_y=int(anchor.get("center_y_1000") or 0),
         recovered=recovered,
+        anchor_found=visible is not None,
+        probe_method=method,
     )
     return notches
 
@@ -2091,6 +2113,12 @@ def compact_title(value: str) -> str:
 def canonical_title_for_match(value: str) -> str:
     """生成用于比对的标题文本，兼容本地 OCR 的少量高频字符误识别。"""
     compact = compact_title(value).replace("丨", "").replace("｜", "").replace("|", "")
+    # 标题里的拼音声调在卡片 OCR 中经常丢失（“橘（jú）子”读成“橘（ju）子”）。
+    # 去掉拉丁字母的声调符号后两者一致；汉字不受 NFKD 影响。
+    compact = "".join(
+        char for char in unicodedata.normalize("NFKD", compact)
+        if not unicodedata.combining(char)
+    )
     # 在公众号标题中，OCR 常把 AI 末尾的大写 I 读成小写 l。
     # 这里只处理已知品牌词，避免对普通中文标题做过宽的替换。
     return (
@@ -3268,14 +3296,48 @@ def profile_feed_from_uia(window: WindowInfo, account: str = "") -> dict[str, An
     return feed_from_probe(probe_page(window.hwnd), (rect.left, rect.top, rect.right, rect.bottom), account)
 
 
-def locate_profile_article(window: WindowInfo, account: str, title: str, time_group: str) -> tuple[int, int]:
+def card_title_matches(title: str, card_title: str) -> bool:
+    """卡片标题身份比较：短标题只接受去标点后完全一致，长标题沿用容错规则。"""
+    canonical = canonical_title_for_match(title)
+    if not canonical:
+        return False
+    if len(canonical) < SHORT_TITLE_LENGTH:
+        return canonical_title_for_match(card_title) == canonical
+    return titles_match(title, card_title)
+
+
+def narrow_by_metrics(
+    matches: list[dict[str, Any]], read_count: Any, like_count: Any
+) -> list[dict[str, Any]]:
+    """同日期出现同名卡片时，用列表上的阅读/点赞数区分；数字缺失或对不上时保持原样。"""
+    if len(matches) <= 1 or not isinstance(read_count, int) or not isinstance(like_count, int):
+        return matches
+    exact = [
+        card for card in matches
+        if card.get("list_read_count") == read_count and card.get("list_like_count") == like_count
+    ]
+    return exact or matches
+
+
+def locate_profile_article(
+    window: WindowInfo,
+    account: str,
+    title: str,
+    time_group: str,
+    read_count: int | None = None,
+    like_count: int | None = None,
+) -> tuple[int, int]:
     """返回列表后按标题与日期重找锚点，最多六次滚动恢复，不复用旧坐标。"""
     for _ in range(7):
         payload = probe_page(window.hwnd)
         rect = window.rect
         feed = feed_from_probe(payload, (rect.left, rect.top, rect.right, rect.bottom), account)
-        matches = [card for card in feed["articles"]
-                   if titles_match(title, card["title"]) and card.get("time_group") == time_group]
+        matches = narrow_by_metrics(
+            [card for card in feed["articles"]
+             if card_title_matches(title, card["title"]) and card.get("time_group") == time_group],
+            read_count,
+            like_count,
+        )
         if len(matches) == 1:
             card = matches[0]
             if card.get("click_target") == "card-center":
@@ -3291,7 +3353,7 @@ def locate_profile_article(window: WindowInfo, account: str, title: str, time_gr
         if len(matches) > 1:
             raise RuntimeError("同一日期存在多个匹配标题，拒绝猜测文章")
         rows = [row for doc in payload.get("documents", []) for row in doc.get("rows", [])
-                if titles_match(title, row.get("text", ""))]
+                if card_title_matches(title, row.get("text", ""))]
         if len(rows) != 1:
             break
         y = (rows[0]["rect"][1] + rows[0]["rect"][3]) / 2
@@ -3307,7 +3369,7 @@ def locate_profile_article(window: WindowInfo, account: str, title: str, time_gr
     if identity.role == "profile":
         try:
             fresh = PROFILE_OCR.inspect_profile_feed(capture_window(window.rect))
-            point = locate_ocr_card(fresh, title, time_group, window.rect)
+            point = locate_ocr_card(fresh, title, time_group, window.rect, read_count, like_count)
             if point and page_from_probe(probe_page(window.hwnd), account) == identity:
                 log_event("article_anchor_recovered", account=account, title=title, method="fresh-profile-ocr")
                 return point
@@ -3316,9 +3378,21 @@ def locate_profile_article(window: WindowInfo, account: str, title: str, time_gr
     raise RuntimeError("无法恢复目标文章的列表位置，已停止使用旧坐标")
 
 
-def locate_ocr_card(feed: dict, title: str, time_group: str, rect: Rect) -> tuple[int, int] | None:
-    """仅使用新截图上的日期标签和卡片坐标，缺日期、标题过短或多匹配均拒绝点击。"""
-    if len(canonical_title_for_match(title)) < 5:
+def locate_ocr_card(
+    feed: dict,
+    title: str,
+    time_group: str,
+    rect: Rect,
+    read_count: int | None = None,
+    like_count: int | None = None,
+) -> tuple[int, int] | None:
+    """仅使用新截图上的日期标签和卡片坐标，缺日期或无法唯一确认时拒绝点击。
+
+    标题长度不作为拒绝理由：短标题（如“好消息”）必须与卡片去标点后完全一致；
+    同一日期出现多张同名卡片时用阅读/点赞数区分，仍无法区分才拒绝猜测。
+    点击后还会校验正文标题、公众号和链接，身份不符不会入库。
+    """
+    if not canonical_title_for_match(title):
         return None
     events = [(int(r["center_y_1000"]), "date", r) for r in feed.get("time_labels", [])]
     events += [(int(r["center_y_1000"]), "article", r) for r in feed.get("articles", [])]
@@ -3327,14 +3401,18 @@ def locate_ocr_card(feed: dict, title: str, time_group: str, rect: Rect) -> tupl
         if kind == "date":
             group = row.get("text", "")
         elif (normalize_title(group) == normalize_title(time_group)
-              and titles_match(title, row.get("title", ""))):
+              and card_title_matches(title, row.get("title", ""))):
             x = int(row["center_x_1000"])
             if 0 < x < 1000 and 0 < y < 1000:
-                matches.append((rect.left + round(rect.width * x / 1000),
-                                rect.top + round(rect.height * y / 1000)))
+                matches.append({
+                    **row,
+                    "point": (rect.left + round(rect.width * x / 1000),
+                              rect.top + round(rect.height * y / 1000)),
+                })
+    matches = narrow_by_metrics(matches, read_count, like_count)
     if len(matches) > 1:
         raise RuntimeError("同一日期存在多个匹配标题，拒绝猜测文章")
-    return matches[0] if matches else None
+    return matches[0]["point"] if matches else None
 
 
 def profile_feed_has_recognition_gap(feed: dict[str, Any]) -> bool:
@@ -3359,12 +3437,26 @@ def merge_unrecognized_profile_cards(
     """把 OCR 在空档里看到、无障碍树没有返回的卡片补进当前列表。"""
     articles = [dict(article) for article in primary.get("articles") or []]
 
-    def already_known(title: str) -> bool:
-        return any(titles_match(title, str(article.get("title") or "")) for article in articles)
+    def already_known(article: dict[str, Any]) -> bool:
+        title = str(article.get("title") or "")
+        same = [known for known in articles if card_title_matches(title, str(known.get("title") or ""))]
+        if not same:
+            return False
+        if len(canonical_title_for_match(title)) >= SHORT_TITLE_LENGTH:
+            return True
+        # 同名但阅读/点赞数都不同的是另一篇短标题文章，不能当成已识别卡片吞掉。
+        read, like = article.get("list_read_count"), article.get("list_like_count")
+        if isinstance(read, int) and isinstance(like, int):
+            return any(
+                not isinstance(known.get("list_read_count"), int)
+                or (known.get("list_read_count"), known.get("list_like_count")) == (read, like)
+                for known in same
+            )
+        return True
 
     for article in extra.get("articles") or []:
         title = str(article.get("title") or "").strip()
-        if len(canonical_title_for_match(title)) < 5 or already_known(title):
+        if not canonical_title_for_match(title) or already_known(article):
             continue
         merged = dict(article)
         if not merged.get("screen_point"):
@@ -3692,8 +3784,13 @@ def build_card_signature(
     return group, title, read_count, like_count
 
 
-def build_card_title_signature(time_group: str, article: dict[str, Any]) -> tuple[str, str] | None:
-    """生成本轮终态去重指纹；互动数缺失时仍可阻止同一卡片重复打开。"""
+def build_card_title_signature(time_group: str, article: dict[str, Any]) -> tuple[Any, ...] | None:
+    """生成本轮终态去重指纹；互动数缺失时仍可阻止同一卡片重复打开。
+
+    短标题（如“通知”“好消息”）同一天重名的概率远高于长标题，若只按日期+标题
+    去重，第二篇会被误判为“已处理”而漏采。因此短标题在互动数可读时把阅读/点赞
+    一并纳入指纹；同一篇被重复打开时，打开后的 URL 去重仍会拦截，不会重复入库。
+    """
     # 去除省略号、引号和 OCR 常见 AI/Al 差异，避免同一卡片在相邻屏幕中
     # 仅因展示截断不同而被重复打开。
     raw_title = str(article.get("title") or "")
@@ -3701,7 +3798,13 @@ def build_card_title_signature(time_group: str, article: dict[str, Any]) -> tupl
     if ("…" in raw_title or "..." in raw_title) and len(title) < 6:
         return None  # 例如“背....”，不能当作可唯一定位的文章标题。
     group = normalize_title(time_group)
-    return (group, title) if group and title else None
+    if not group or not title:
+        return None
+    read_count = article.get("list_read_count")
+    like_count = article.get("list_like_count")
+    if len(title) < SHORT_TITLE_LENGTH and isinstance(read_count, int) and isinstance(like_count, int):
+        return group, title, read_count, like_count
+    return group, title
 
 
 def collect_searched_account(
@@ -3945,8 +4048,8 @@ def collect_profile_account(
     # 卡片指纹仅在成功后登记；URL 仍作为打开文章后的最终精确去重依据。
     successful_card_signatures: set[tuple[str, str, int, int]] = set()
     # 同一标题卡片无论成功、跳过还是三次失败，达到终态后本轮都不再重复打开。
-    terminal_card_title_signatures: set[tuple[str, str]] = set()
-    observed_title_signatures: set[tuple[str, str]] = set()
+    terminal_card_title_signatures: set[tuple[Any, ...]] = set()
+    observed_title_signatures: set[tuple[Any, ...]] = set()
     invalid_title_signatures: set[tuple[str, str]] = set()
     successful_urls: set[str] = set()
     skipped_card_duplicate_count = 0
@@ -4150,7 +4253,10 @@ def collect_profile_account(
                             checkpoint = navigation.checkpoint()
                             baseline_hwnds = {w.hwnd for w in enumerate_wechat_windows()}
                             # 从当前页面重新定位标题，返回后的滚动变化不能沿用旧坐标。
-                            point = locate_profile_article(profile_window, observed_account_name, title, current_group)
+                            point = locate_profile_article(
+                                profile_window, observed_account_name, title, current_group,
+                                event.get("list_read_count"), event.get("list_like_count"),
+                            )
                         else:
                             point = event["screen_point"]
                         click(*point)
@@ -4278,7 +4384,19 @@ def collect_profile_account(
                         (article_dir / f"attempt-{article_attempt}-error.txt").write_text(
                             last_error, encoding="utf-8"
                         )
-                        if isinstance(exc, ArticleMismatchError) or "多个匹配标题" in last_error or "无法恢复目标文章的列表位置" in last_error:
+                        identity_error = (
+                            isinstance(exc, ArticleMismatchError)
+                            or "多个匹配标题" in last_error
+                            or "无法恢复目标文章的列表位置" in last_error
+                        )
+                        # 共享浏览器模式每次都从新截图重新定位卡片；正文与卡片不符可能只是
+                        # 列表在点击瞬间位移，允许再定位一次，避免一次误点就漏掉整篇文章。
+                        retry_mismatch = (
+                            isinstance(exc, ArticleMismatchError)
+                            and navigation is not None
+                            and article_attempt < MISMATCH_RETRY_ATTEMPTS
+                        )
+                        if identity_error and not retry_mismatch:
                             # 身份歧义不是加载超时，重试同一坐标不会得到可靠身份。
                             failure = {"account": account_name, "title": title,
                                        "error": last_error, "category": "card_identity"}

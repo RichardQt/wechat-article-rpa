@@ -80,7 +80,7 @@ def _get_mysql_connection() -> pymysql.connections.Connection:
     )
 ACCOUNT_ALIASES_PATH = RPA_DIR / "config" / "account_aliases.json"
 ARTICLE_EXPORT_LIMIT = 10_000
-# MongoDB 中的 publishDate 沿用北京时间的无时区存储，因此筛选边界也必须固定为 UTC+8。
+# MySQL 中的 publish_date 沿用公众号页面显示的北京时间（无时区 DATETIME），因此筛选边界也必须固定为 UTC+8。
 BEIJING_TIMEZONE = timezone(timedelta(hours=8))
 # 团队资讯页只提供只读浏览能力；采集控制台、配置和导出必须由管理员访问。
 # 可通过环境变量覆盖默认凭据，便于部署时接入自己的密钥管理方式。
