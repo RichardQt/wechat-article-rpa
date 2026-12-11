@@ -3705,7 +3705,7 @@ def is_older_time_boundary(value: str) -> bool:
     """星期或具体日期表示早于「昨天」。匹配任意星期几，不认某一个固定日期。"""
     text = unicodedata.normalize("NFKC", value or "").strip()
     return bool(
-        re.search(r"(?:星期|周)[一二三四五六日天1-7]", text)
+        re.search(r"(?:星期|周)[一二三四五六日天1-7\-–—]?", text)
         or re.search(r"(?:\d{4}年)?\d{1,2}月\d{1,2}日", text)
         or re.search(r"\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b", text)
     )

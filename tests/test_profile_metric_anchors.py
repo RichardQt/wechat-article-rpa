@@ -95,6 +95,43 @@ class ProfileMetricAnchorTests(unittest.TestCase):
 
         self.assertEqual([item["text"] for item in feed["time_labels"]], ["置顶", "昨天", "贴图"])
 
+    def test_ocr_truncated_weekday_still_counts_as_time_label(self) -> None:
+        # RapidOCR 把「星期一」读成「星期-」「星期」时，日期分组不能丢，
+        # 否则 time_labels=0 触发「资料页识别不完整」而放弃整个账号。
+        screenshot = Image.new("RGB", (1000, 1600), "white")
+        rows = [
+            row("昨天", 100, 200, 160, 230),
+            row("深化集中整治·守护民生民利", 260, 560, 620, 590),
+            row("阅读209 赞6", 260, 610, 470, 640),
+            row("星期-", 100, 700, 160, 730),
+            row("星期", 100, 1000, 160, 1030),
+            row("早安栖霞", 260, 1100, 400, 1130),
+            row("阅读3874 赞32", 260, 1140, 470, 1170),
+        ]
+        detector = WeChatProfileOCR()
+        with patch.object(detector, "_rows", return_value=rows):
+            feed = detector.inspect_profile_feed(screenshot)
+
+        self.assertIn("星期-", [item["text"] for item in feed["time_labels"]])
+        self.assertIn("星期", [item["text"] for item in feed["time_labels"]])
+        self.assertEqual([item["title"] for item in feed["articles"]], ["深化集中整治·守护民生民利", "早安栖霞"])
+
+    def test_merged_navigation_label_is_excluded(self) -> None:
+        # 导航「贴图文章」被 OCR 并成一行时不能当成文章标题或分区。
+        screenshot = Image.new("RGB", (1000, 1000), "white")
+        rows = [
+            row("全部", 80, 340, 130, 370),
+            row("贴图文章", 160, 340, 320, 370),
+            row("视频号", 340, 340, 420, 370),
+            row("置顶", 80, 430, 130, 460),
+            row("昨天", 80, 700, 140, 730),
+        ]
+        detector = WeChatProfileOCR()
+        with patch.object(detector, "_rows", return_value=rows):
+            feed = detector.inspect_profile_feed(screenshot)
+
+        self.assertEqual([item["title"] for item in feed["articles"]], [])
+
 
 if __name__ == "__main__":
     unittest.main()
